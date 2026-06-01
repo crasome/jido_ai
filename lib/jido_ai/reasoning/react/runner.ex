@@ -903,85 +903,30 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
     timeout_ms = normalize_timeout(config.tool_exec[:timeout_ms])
     telemetry_metadata = %{call_id: pending_call.id, tool_call_id: pending_call.id}
 
-    # Steering pre_tool callback — fires once per tool (first attempt only)
-    case invoke_pre_tool(config, pending_call.name, pending_call.arguments, context, attempt) do
-      {:proceed, effective_args} ->
-        result =
-          safe_execute_module(module, effective_args, context,
-            timeout: timeout_ms,
-            max_retries: 0,
-            telemetry_metadata: telemetry_metadata
-          )
+    result =
+      safe_execute_module(module, pending_call.arguments, context,
+        timeout: timeout_ms,
+        max_retries: 0,
+        telemetry_metadata: telemetry_metadata
+      )
 
-        duration_ms = max(System.monotonic_time(:millisecond) - start_ms, 0)
-        max_retries = normalize_retry_count(config.tool_exec[:max_retries])
-        backoff_ms = normalize_backoff(config.tool_exec[:retry_backoff_ms])
+    duration_ms = max(System.monotonic_time(:millisecond) - start_ms, 0)
+    max_retries = normalize_retry_count(config.tool_exec[:max_retries])
+    backoff_ms = normalize_backoff(config.tool_exec[:retry_backoff_ms])
 
-        case Error.retryable?(result) and attempt <= max_retries do
-          true ->
-            case backoff_ms > 0 do
-              true -> Process.sleep(backoff_ms)
-              _ -> :ok
-            end
-
-            updated_call = %{pending_call | arguments: effective_args}
-            do_execute_tool_with_retries(updated_call, module, config, context, attempt + 1)
-
-          _ ->
-            # Steering post_tool callback
-            final_result = invoke_post_tool(config, pending_call.name, result, context)
-            {pending_call, final_result, attempt, duration_ms}
+    case Error.retryable?(result) and attempt <= max_retries do
+      true ->
+        case backoff_ms > 0 do
+          true -> Process.sleep(backoff_ms)
+          _ -> :ok
         end
 
-      :skip ->
-        duration_ms = max(System.monotonic_time(:millisecond) - start_ms, 0)
-        {pending_call, {:error, %{type: :tool_skipped, message: "Tool skipped by steering callback"}, []}, 0, duration_ms}
+        do_execute_tool_with_retries(pending_call, module, config, context, attempt + 1)
+
+      _ ->
+        {pending_call, result, attempt, duration_ms}
     end
   end
-
-  # ── Steering Callback Helpers ─────────────────────────────────────────
-
-  defp invoke_pre_tool(%Config{pre_tool: nil}, _name, args, _context, _attempt) do
-    {:proceed, args}
-  end
-
-  defp invoke_pre_tool(%Config{pre_tool: pre_tool}, name, args, context, _attempt)
-       when is_function(pre_tool, 3) do
-    case pre_tool.(name, args, context) do
-      :proceed -> {:proceed, args}
-      :skip -> :skip
-      {:modify, new_args} -> {:proceed, new_args}
-      _other -> {:proceed, args}
-    end
-  rescue
-    _error ->
-      Logger.warning("pre_tool callback crashed, skipping tool", tool_name: name)
-      :skip
-  end
-
-  defp invoke_post_tool(%Config{post_tool: nil}, _name, result, _context), do: result
-
-  defp invoke_post_tool(%Config{post_tool: post_tool}, name, result, context)
-       when is_function(post_tool, 3) do
-    # Unwrap the result tuple for the callback — callers expect the tool's data map,
-    # not the internal {:ok, data, effects} wrapper from Turn.execute_module.
-    unwrapped = unwrap_tool_result(result)
-
-    case post_tool.(name, unwrapped, context) do
-      :proceed -> result
-      {:summarize, summary} when is_binary(summary) -> {:ok, summary}
-      _other -> result
-    end
-  rescue
-    _error ->
-      Logger.warning("post_tool callback crashed, using original result", tool_name: name)
-      result
-  end
-
-  defp unwrap_tool_result({:ok, data, _effects}), do: data
-  defp unwrap_tool_result({:error, error, _effects}), do: {:error, error}
-  defp unwrap_tool_result({:ok, data}), do: data
-  defp unwrap_tool_result(other), do: other
 
   defp finalize(%State{} = state, owner, ref, %Config{} = config) do
     {state, _token} = emit_checkpoint(state, owner, ref, config, :terminal)

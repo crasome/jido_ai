@@ -31,7 +31,12 @@ defmodule Jido.AI.Actions.HelpersTest do
 
     test "returns error for invalid model format" do
       assert {:error, :invalid_model_format} = Helpers.resolve_model(123, :fast)
-      assert {:error, :invalid_model_format} = Helpers.resolve_model([:invalid], :fast)
+    end
+
+    test "passes through list as chain input" do
+      # Lists are now valid inputs for chain fallback support
+      assert {:ok, [:invalid]} = Helpers.resolve_model([:invalid], :fast)
+      assert {:ok, ["model-a", "model-b"]} = Helpers.resolve_model(["model-a", "model-b"], :fast)
     end
   end
 
