@@ -330,11 +330,19 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
   end
 
   defp build_turn_request(%State{} = state, %Config{} = config, runtime_context) do
+    # Use chain when non-empty for model fallback support.
+    # For streaming, only the first model in chain is used (no mid-stream fallback).
+    effective_model =
+      case config.chain do
+        [] -> config.model
+        chain -> chain
+      end
+
     base_request = %{
       messages: AIContext.to_messages(state.context),
       llm_opts: config |> Config.llm_opts() |> maybe_put_previous_response_id(state.llm_response_id),
       tools: config.tools,
-      model: config.model
+      model: effective_model
     }
 
     with {:ok, request} <- maybe_transform_request(base_request, state, config, runtime_context),
@@ -446,7 +454,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
   end
 
   defp request_turn_stream(%State{} = state, owner, ref, %Config{} = config, messages, llm_opts, model) do
-    case ReqLLM.Generation.stream_text(model, messages, llm_opts) do
+    case config.generation_module.stream_text(model, messages, llm_opts) do
       {:ok, stream_response} ->
         announce_stream_control(owner, ref, stream_response)
 
@@ -461,7 +469,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
   end
 
   defp request_turn_generate(%State{} = state, %Config{} = config, messages, llm_opts, model) do
-    case ReqLLM.Generation.generate_text(model, messages, llm_opts) do
+    case config.generation_module.generate_text(model, messages, llm_opts) do
       {:ok, response} ->
         consume_generate(state, config, response, model)
 
@@ -895,30 +903,85 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
     timeout_ms = normalize_timeout(config.tool_exec[:timeout_ms])
     telemetry_metadata = %{call_id: pending_call.id, tool_call_id: pending_call.id}
 
-    result =
-      safe_execute_module(module, pending_call.arguments, context,
-        timeout: timeout_ms,
-        max_retries: 0,
-        telemetry_metadata: telemetry_metadata
-      )
+    # Steering pre_tool callback — fires once per tool (first attempt only)
+    case invoke_pre_tool(config, pending_call.name, pending_call.arguments, context, attempt) do
+      {:proceed, effective_args} ->
+        result =
+          safe_execute_module(module, effective_args, context,
+            timeout: timeout_ms,
+            max_retries: 0,
+            telemetry_metadata: telemetry_metadata
+          )
 
-    duration_ms = max(System.monotonic_time(:millisecond) - start_ms, 0)
-    max_retries = normalize_retry_count(config.tool_exec[:max_retries])
-    backoff_ms = normalize_backoff(config.tool_exec[:retry_backoff_ms])
+        duration_ms = max(System.monotonic_time(:millisecond) - start_ms, 0)
+        max_retries = normalize_retry_count(config.tool_exec[:max_retries])
+        backoff_ms = normalize_backoff(config.tool_exec[:retry_backoff_ms])
 
-    case Error.retryable?(result) and attempt <= max_retries do
-      true ->
-        case backoff_ms > 0 do
-          true -> Process.sleep(backoff_ms)
-          _ -> :ok
+        case Error.retryable?(result) and attempt <= max_retries do
+          true ->
+            case backoff_ms > 0 do
+              true -> Process.sleep(backoff_ms)
+              _ -> :ok
+            end
+
+            updated_call = %{pending_call | arguments: effective_args}
+            do_execute_tool_with_retries(updated_call, module, config, context, attempt + 1)
+
+          _ ->
+            # Steering post_tool callback
+            final_result = invoke_post_tool(config, pending_call.name, result, context)
+            {pending_call, final_result, attempt, duration_ms}
         end
 
-        do_execute_tool_with_retries(pending_call, module, config, context, attempt + 1)
-
-      _ ->
-        {pending_call, result, attempt, duration_ms}
+      :skip ->
+        duration_ms = max(System.monotonic_time(:millisecond) - start_ms, 0)
+        {pending_call, {:error, %{type: :tool_skipped, message: "Tool skipped by steering callback"}, []}, 0, duration_ms}
     end
   end
+
+  # ── Steering Callback Helpers ─────────────────────────────────────────
+
+  defp invoke_pre_tool(%Config{pre_tool: nil}, _name, args, _context, _attempt) do
+    {:proceed, args}
+  end
+
+  defp invoke_pre_tool(%Config{pre_tool: pre_tool}, name, args, context, _attempt)
+       when is_function(pre_tool, 3) do
+    case pre_tool.(name, args, context) do
+      :proceed -> {:proceed, args}
+      :skip -> :skip
+      {:modify, new_args} -> {:proceed, new_args}
+      _other -> {:proceed, args}
+    end
+  rescue
+    _error ->
+      Logger.warning("pre_tool callback crashed, skipping tool", tool_name: name)
+      :skip
+  end
+
+  defp invoke_post_tool(%Config{post_tool: nil}, _name, result, _context), do: result
+
+  defp invoke_post_tool(%Config{post_tool: post_tool}, name, result, context)
+       when is_function(post_tool, 3) do
+    # Unwrap the result tuple for the callback — callers expect the tool's data map,
+    # not the internal {:ok, data, effects} wrapper from Turn.execute_module.
+    unwrapped = unwrap_tool_result(result)
+
+    case post_tool.(name, unwrapped, context) do
+      :proceed -> result
+      {:summarize, summary} when is_binary(summary) -> {:ok, summary}
+      _other -> result
+    end
+  rescue
+    _error ->
+      Logger.warning("post_tool callback crashed, using original result", tool_name: name)
+      result
+  end
+
+  defp unwrap_tool_result({:ok, data, _effects}), do: data
+  defp unwrap_tool_result({:error, error, _effects}), do: {:error, error}
+  defp unwrap_tool_result({:ok, data}), do: data
+  defp unwrap_tool_result(other), do: other
 
   defp finalize(%State{} = state, owner, ref, %Config{} = config) do
     {state, _token} = emit_checkpoint(state, owner, ref, config, :terminal)
