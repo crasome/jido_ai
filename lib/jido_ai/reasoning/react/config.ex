@@ -60,6 +60,10 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
               system_prompt: Zoi.string() |> Zoi.nullish(),
               tools: Zoi.map() |> Zoi.default(%{}),
               request_transformer: Zoi.atom() |> Zoi.nullish(),
+              generation_module: Zoi.atom() |> Zoi.default(ReqLLM.Generation),
+              chain: Zoi.list(Zoi.any()) |> Zoi.default([]),
+              pre_tool: Zoi.any() |> Zoi.nullish(),
+              post_tool: Zoi.any() |> Zoi.nullish(),
               pending_input_server: Zoi.any() |> Zoi.nullish(),
               max_iterations: Zoi.integer() |> Zoi.default(@default_max_iterations),
               streaming: Zoi.boolean() |> Zoi.default(true),
@@ -145,6 +149,10 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
 
     attrs = %{
       version: 1,
+      generation_module: get_opt(opts_map, :generation_module, ReqLLM.Generation),
+      chain: normalize_chain(get_opt(opts_map, :chain, [])),
+      pre_tool: get_opt(opts_map, :pre_tool, nil),
+      post_tool: get_opt(opts_map, :post_tool, nil),
       model: resolved_model,
       system_prompt: normalize_optional_binary(get_opt(opts_map, :system_prompt, nil)),
       tools: tools,
@@ -264,6 +272,9 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
     normalized_overrides = normalize_llm_opts(overrides, provider_opt_keys_by_string)
     maybe_merge_llm_opts(base_opts, normalized_overrides)
   end
+
+  defp normalize_chain(chain) when is_list(chain), do: chain
+  defp normalize_chain(_), do: []
 
   defp normalize_opts(opts) when is_list(opts), do: Map.new(opts)
   defp normalize_opts(opts) when is_map(opts), do: opts
