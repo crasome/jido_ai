@@ -202,6 +202,9 @@ defmodule Jido.AI do
   def resolve_model(%LLMDB.Model{} = model), do: model
   def resolve_model(model) when is_map(model) and not is_struct(model), do: model
 
+  # Pass through lists of model specs (chain walking support)
+  def resolve_model(models) when is_list(models), do: models
+
   def resolve_model({provider, model_id, provider_opts} = model)
       when is_atom(provider) and is_binary(model_id) and is_list(provider_opts),
       do: model
@@ -222,6 +225,8 @@ defmodule Jido.AI do
   @spec model_label(model_input()) :: String.t()
   def model_label(model) when is_atom(model), do: model |> resolve_model() |> model_label()
   def model_label(model) when is_binary(model), do: model
+  # Lists (chain walking) — return human-readable representation
+  def model_label(models) when is_list(models), do: Enum.join(models, " -> ")
 
   def model_label(model) do
     case ReqLLM.model(model) do
@@ -236,6 +241,8 @@ defmodule Jido.AI do
     do: model |> resolve_model() |> model_fingerprint_segment()
 
   def model_fingerprint_segment(model) when is_binary(model), do: model
+  # Lists (chain walking) — fingerprint the joined chain
+  def model_fingerprint_segment(models) when is_list(models), do: Enum.join(models, "|")
 
   def model_fingerprint_segment(model) do
     model
@@ -246,6 +253,9 @@ defmodule Jido.AI do
 
   @doc false
   @spec provider_opt_keys(model_input()) :: %{optional(String.t()) => atom()}
+  # Lists (chain walking) — cannot resolve provider opts for a chain, return empty
+  def provider_opt_keys(model) when is_list(model), do: %{}
+
   def provider_opt_keys(model) do
     with {:ok, %LLMDB.Model{} = normalized} <- ReqLLM.model(resolve_model(model)),
          provider when is_atom(provider) <- Map.get(normalized, :provider),
